@@ -18,9 +18,14 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("orders", sa.Column("order_title", sa.String(length=255), nullable=True))
-    op.add_column("orders", sa.Column("order_basis", sa.Text(), nullable=True))
-    op.add_column("orders", sa.Column("responsible_person", sa.String(length=255), nullable=True))
+    # Колонки уже есть в начальной миграции; добавляем только для БД, созданных до нее.
+    existing = {column["name"] for column in sa.inspect(op.get_bind()).get_columns("orders")}
+    if "order_title" not in existing:
+        op.add_column("orders", sa.Column("order_title", sa.String(length=255), nullable=True))
+    if "order_basis" not in existing:
+        op.add_column("orders", sa.Column("order_basis", sa.Text(), nullable=True))
+    if "responsible_person" not in existing:
+        op.add_column("orders", sa.Column("responsible_person", sa.String(length=255), nullable=True))
 
 
 def downgrade() -> None:

@@ -104,6 +104,8 @@ def validate_request_fields(
         start = require_date("start_date")
         end = require_date("end_date")
         require_positive_number("days_count")
+        if "days_count" not in errors and float(strip_text(fields.get("days_count"))) > 365:
+            errors["days_count"] = "Не более 365 календарных дней"
         if start and end and end < start:
             errors["end_date"] = "Дата окончания не может быть раньше даты начала"
 

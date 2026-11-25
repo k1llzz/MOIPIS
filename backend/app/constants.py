@@ -59,6 +59,8 @@ class RequestStatus(StrEnum):
     APPROVED = "Утверждена"
     REJECTED = "Отклонена"
     COMPLETED = "Завершена"
+    INCLUDED = "Включена в сводный приказ"
+    FORMING = "Формирование состава"
 
 
 class RegistrationStatus(StrEnum):
@@ -146,6 +148,15 @@ DEFAULT_DOCUMENT_TYPES = [
             {"name": "old_value", "label": "Прежнее значение", "type": "text", "required": True},
             {"name": "new_value", "label": "Новое значение", "type": "text", "required": True},
             {"name": "reason", "label": "Основание изменения", "type": "textarea", "required": True},
+        ],
+    },
+    {
+        "code": "summary_order",
+        "name": "Сводный приказ",
+        "description": "Сводный приказ по нескольким кадровым заявкам (формирует кадровый отдел).",
+        "requires_file": False,
+        "fields": [
+            {"name": "order_title", "label": "Заголовок сводного приказа", "type": "text", "required": True},
         ],
     },
     {

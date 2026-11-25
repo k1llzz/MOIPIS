@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from sqlalchemy import select
 
 from app.constants import DEFAULT_DOCUMENT_TYPES, ROLE_LABELS, RoleCode
 from app.core.security import get_password_hash
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, engine
 from app.models import DocumentType, Employee, Role, User
+
+
+SQL_DIR = Path(__file__).resolve().parents[2] / "sql"
+# 03 — шаблоны задания 3-1-1, 07 — взаимодействующие процессы задания 3-1-2
+PROCESS_TEMPLATE_SCRIPTS = [SQL_DIR / "03_process_templates.sql", SQL_DIR / "07_interaction_templates.sql"]
 
 
 DEMO_EMPLOYEES = [
@@ -112,6 +119,17 @@ def seed() -> None:
         db.commit()
     finally:
         db.close()
+    seed_process_templates()
+
+
+def seed_process_templates() -> None:
+    """Справочники, классификатор и шаблоны процессов (идемпотентно, только PostgreSQL)."""
+    if engine.dialect.name != "postgresql":
+        print("Каркас процессов требует PostgreSQL — шаблоны процессов не загружены.")
+        return
+    with engine.begin() as connection:
+        for script in PROCESS_TEMPLATE_SCRIPTS:
+            connection.connection.driver_connection.execute(script.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

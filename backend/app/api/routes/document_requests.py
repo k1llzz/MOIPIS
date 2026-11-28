@@ -16,41 +16,55 @@ from app.core.config import settings
 from app.db.session import get_db
 from app.models import AttachedFile, DocumentRequest, DocumentType, Order, RequestField, Role, User
 from app.schemas import (
+    DecisionCreate,
     DocumentRequestCreate,
+    MemberAssign,
     DocumentRequestRead,
     DocumentRequestUpdate,
     HrDecision,
     ManagerDecision,
     OrderCreate,
     OrderRead,
+    ProcessStateRead,
 )
+from app.services import process_engine
 from app.services.audit import log_action
 from app.services.documents import download_filename, generate_request_docx
+from app.services.process_engine import DecisionCode
 from app.services.validation import ValidationError, fields_from_request, validate_file_name_and_size, validate_request_fields
 
 
 router = APIRouter()
+
+SUMMARY_ORDER = "summary_order"
 
 
 def _stringify_fields(fields: dict[str, str | int | float | bool | None]) -> list[RequestField]:
     return [RequestField(field_name=name, field_value="" if value is None else str(value)) for name, value in fields.items()]
 
 
-def _can_view_request(user: User, request: DocumentRequest) -> bool:
+def _can_view_request(user: User, request: DocumentRequest, db: Session | None = None) -> bool:
     if user.role.name in {RoleCode.ADMIN, RoleCode.HR}:
         return True
     if user.role.name == RoleCode.EMPLOYEE and user.employee_id == request.employee_id:
         return True
     if user.role.name == RoleCode.MANAGER and (request.employee_id == user.employee_id or request.manager_id == user.id):
         return True
+    # руководитель видит заявку, по которой ему доступен подпроцесс (виза)
+    if user.role.name == RoleCode.MANAGER and db is not None:
+        return request.id in process_engine.requests_with_subprocess_access(db, user)
     return False
+
+
+def _is_summary(request: DocumentRequest) -> bool:
+    return request.document_type.code == SUMMARY_ORDER
 
 
 def _get_visible_request(db: Session, request_id: int, current_user: User) -> DocumentRequest:
     request = db.get(DocumentRequest, request_id)
     if request is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Заявка не найдена")
-    if not _can_view_request(current_user, request):
+    if not _can_view_request(current_user, request, db):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Недостаточно прав")
     return request
 
@@ -150,7 +164,14 @@ def list_document_requests(
     if current_user.role.name == RoleCode.EMPLOYEE:
         query = query.where(DocumentRequest.employee_id == current_user.employee_id)
     elif current_user.role.name == RoleCode.MANAGER:
-        query = query.where(or_(DocumentRequest.employee_id == current_user.employee_id, DocumentRequest.manager_id == current_user.id))
+        visa_ids = process_engine.requests_with_subprocess_access(db, current_user)
+        query = query.where(
+            or_(
+                DocumentRequest.employee_id == current_user.employee_id,
+                DocumentRequest.manager_id == current_user.id,
+                DocumentRequest.id.in_(visa_ids),
+            )
+        )
 
     return db.scalars(query).unique().all()
 
@@ -181,6 +202,8 @@ def create_document_request(
     document_type = db.get(DocumentType, payload.document_type_id)
     if document_type is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Тип документа не найден")
+    if document_type.code == SUMMARY_ORDER and current_user.role.name not in {RoleCode.HR, RoleCode.ADMIN}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Сводный приказ формирует кадровый отдел")
     try:
         validate_request_fields(document_type, payload.fields, has_required_file=document_type.code != "sick_leave")
     except ValidationError as exc:
@@ -194,15 +217,17 @@ def create_document_request(
     request = DocumentRequest(
         document_type_id=payload.document_type_id,
         employee_id=current_user.employee_id,
-        status=payload.status,
+        status=RequestStatus.DRAFT,
         created_by=current_user.id,
         comment=payload.comment,
         fields=_stringify_fields(payload.fields),
     )
     db.add(request)
     db.flush()
-    log_action(db, current_user, f"Создана кадровая заявка со статусом «{request.status}»", "document_request", request.id)
-    if request.status == RequestStatus.SUBMITTED:
+    process = process_engine.start_process(db, request, current_user)
+    log_action(db, current_user, f"Создана кадровая заявка, процесс «{process.template_name}»", "document_request", request.id)
+    if payload.status == RequestStatus.SUBMITTED and document_type.code != SUMMARY_ORDER:
+        process_engine.decide(db, request, DecisionCode.SUBMIT, current_user)
         log_action(db, current_user, "Форма отправлена в кадровый отдел", "document_request", request.id)
     db.commit()
     db.refresh(request)
@@ -255,14 +280,12 @@ def submit_document_request(
     request = _get_visible_request(db, request_id, current_user)
     if current_user.employee_id != request.employee_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Отправить можно только свою заявку")
-    if request.status not in {RequestStatus.DRAFT, RequestStatus.RETURNED}:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Заявка уже отправлена")
     try:
         validate_request_fields(request.document_type, fields_from_request(request), has_required_file=bool(request.files))
     except ValidationError as exc:
         _raise_validation_error(exc)
 
-    request.status = RequestStatus.SUBMITTED
+    process_engine.decide(db, request, DecisionCode.SUBMIT, current_user)
     log_action(db, current_user, "Кадровая заявка отправлена", "document_request", request.id)
     db.commit()
     db.refresh(request)
@@ -311,6 +334,143 @@ def upload_file(
     return request
 
 
+_DECISION_LOG = {
+    DecisionCode.TAKE: "Форма взята на проверку",
+    DecisionCode.RETURN: "Форма возвращена на доработку",
+    DecisionCode.APPROVE: "Приказ утвержден",
+    DecisionCode.REJECT: "Приказ отклонен",
+    DecisionCode.COMPLETE: "Кадровая заявка завершена",
+    DecisionCode.ACCEPT: "Документ принят к учету",
+    DecisionCode.SEND_TO_APPROVAL: "Сводный приказ направлен на утверждение",
+}
+
+
+def _apply_decision(
+    db: Session,
+    request: DocumentRequest,
+    current_user: User,
+    code: str,
+    comment: str | None = None,
+) -> None:
+    """Прикладные правила поверх исполнителя процессов.
+
+    Доступ к состоянию, допустимость решения и сторожевые условия проверяет
+    make_decision() в БД; здесь — только правила, зависящие от конкретной заявки
+    (автор, запрет самоутверждения, назначенный руководитель).
+    """
+    if code == DecisionCode.SUBMIT:
+        if current_user.employee_id != request.employee_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Отправить можно только свою заявку")
+    elif code in {DecisionCode.TAKE, DecisionCode.RETURN, DecisionCode.COMPLETE, DecisionCode.ACCEPT}:
+        # сводный приказ формирует и завершает его автор — кадровый отдел
+        if _is_own_request(current_user, request) and not _is_summary(request):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Нельзя проверять собственную кадровую заявку")
+    elif code in {DecisionCode.APPROVE, DecisionCode.REJECT}:
+        if request.manager_id != current_user.id and current_user.role.name != RoleCode.ADMIN:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Недостаточно прав")
+        if _is_own_request(current_user, request):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Нельзя утверждать собственный приказ")
+        if request.order is None and not _is_summary(request):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Приказ еще не сформирован")
+    elif code == DecisionCode.SEND_TO_APPROVAL:
+        manager = _default_manager(db, request)
+        if manager is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Руководитель не найден")
+        request.manager_id = manager.id
+    elif code == DecisionCode.MAKE_ORDER:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Приказ формируется через POST /order")
+
+    process_engine.decide(db, request, code, current_user, comment)
+    if code in {DecisionCode.TAKE, DecisionCode.RETURN}:
+        request.assigned_to = current_user.id
+    if comment is not None and code != DecisionCode.TAKE:
+        request.comment = comment
+    log_action(db, current_user, _DECISION_LOG.get(code, f"Принято решение «{code}»"), "document_request", request.id)
+
+
+@router.get("/{request_id}/process", response_model=ProcessStateRead)
+def get_request_process(
+    request_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Экземпляр процесса заявки: шаблон, доступные пользователю решения и траектория."""
+    request = _get_visible_request(db, request_id, current_user)
+    process = process_engine.get_process(db, request)
+    if process is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Для заявки не создан процесс")
+    return {
+        "id_process": process.id_process,
+        "id_type_pr": process.id_type_pr,
+        "template_name": process.template_name,
+        "d_beg": process.d_beg,
+        "d_end": process.d_end,
+        "current_state": request.status,
+        "decisions": process_engine.available_decisions(db, request, current_user),
+        "trajectory": process_engine.read_trajectory(db, process),
+        "links": [link for link in process_engine.read_links(db, process) if link["role_kind"] == "MEMBER"],
+        "subprocesses": process_engine.subprocesses(db, process, current_user),
+        "events": process_engine.read_events(db, process),
+    }
+
+
+@router.post("/{request_id}/members", response_model=DocumentRequestRead)
+def add_summary_member(
+    request_id: int,
+    payload: MemberAssign,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles(RoleCode.HR, RoleCode.ADMIN)),
+) -> DocumentRequest:
+    """Событие «Назначение»: включить кадровую заявку в состав сводного приказа."""
+    request = _get_visible_request(db, request_id, current_user)
+    if not _is_summary(request):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Состав есть только у сводного приказа")
+    member = _get_visible_request(db, payload.member_id, current_user)
+    if _is_own_request(current_user, member):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Нельзя включать в приказ собственную заявку")
+    process_engine.assign_member(db, request, member, current_user)
+    log_action(db, current_user, f"Заявка №{member.id} включена в сводный приказ", "document_request", request.id)
+    db.commit()
+    db.refresh(request)
+    return request
+
+
+@router.post("/{request_id}/subprocesses/{process_id}/decisions", response_model=DocumentRequestRead)
+def make_subprocess_decision(
+    request_id: int,
+    process_id: int,
+    payload: DecisionCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> DocumentRequest:
+    """Решение в подпроцессе заявки (например, виза руководителя по переводу)."""
+    request = _get_visible_request(db, request_id, current_user)
+    if _is_own_request(current_user, request):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Нельзя визировать собственную заявку")
+    state = process_engine.decide_subprocess(db, request, process_id, payload.code, current_user, payload.comment)
+    log_action(db, current_user, f"Подпроцесс №{process_id}: «{state}»", "document_request", request.id)
+    db.commit()
+    db.refresh(request)
+    return request
+
+
+@router.post("/{request_id}/decisions", response_model=DocumentRequestRead)
+def make_request_decision(
+    request_id: int,
+    payload: DecisionCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> DocumentRequest:
+    """Универсальное исполнение: принять решение в текущем состоянии процесса."""
+    request = _get_visible_request(db, request_id, current_user)
+    if payload.code == DecisionCode.RETURN and not (payload.comment or "").strip():
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail={"comment": "Укажите причину возврата"})
+    _apply_decision(db, request, current_user, payload.code, payload.comment)
+    db.commit()
+    db.refresh(request)
+    return request
+
+
 @router.post("/{request_id}/hr-decision", response_model=DocumentRequestRead)
 def hr_decision(
     request_id: int,
@@ -319,33 +479,9 @@ def hr_decision(
     current_user: User = Depends(require_roles(RoleCode.HR, RoleCode.ADMIN)),
 ) -> DocumentRequest:
     request = _get_visible_request(db, request_id, current_user)
-    if _is_own_request(current_user, request):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Нельзя проверять собственную кадровую заявку")
-
-    if payload.action == "take":
-        request.status = RequestStatus.HR_REVIEW
-        request.assigned_to = current_user.id
-        action_text = "Форма взята на проверку"
-    elif payload.action == "return":
-        request.status = RequestStatus.RETURNED
-        request.assigned_to = current_user.id
-        request.comment = payload.comment
-        action_text = "Форма возвращена на доработку"
-    elif payload.action == "send_to_manager":
-        if request.order is None:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Сначала сформируйте приказ")
-        manager = _get_target_manager(db, request, payload.manager_id)
-        request.status = RequestStatus.MANAGER_REVIEW
-        request.assigned_to = current_user.id
-        request.manager_id = manager.id
-        request.comment = payload.comment
-        action_text = "Приказ направлен руководителю"
-    elif payload.action == "complete":
-        request.status = RequestStatus.COMPLETED
-        request.comment = payload.comment
-        action_text = "Кадровая заявка завершена"
-
-    log_action(db, current_user, action_text, "document_request", request.id)
+    if payload.action == "send_to_manager":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Приказ направляется руководителю при формировании")
+    _apply_decision(db, request, current_user, payload.action, payload.comment)
     db.commit()
     db.refresh(request)
     return request
@@ -359,25 +495,7 @@ def manager_decision(
     current_user: User = Depends(require_roles(RoleCode.MANAGER, RoleCode.ADMIN)),
 ) -> DocumentRequest:
     request = _get_visible_request(db, request_id, current_user)
-    if request.status != RequestStatus.MANAGER_REVIEW:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Приказ не находится на утверждении")
-    if request.manager_id != current_user.id and current_user.role.name != RoleCode.ADMIN:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Недостаточно прав")
-    if _is_own_request(current_user, request):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Нельзя утверждать собственный приказ")
-    if request.order is None:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Приказ еще не сформирован")
-
-    if payload.action == "approve":
-        request.status = RequestStatus.APPROVED
-        request.comment = payload.comment
-        action = "Приказ утвержден"
-    else:
-        request.status = RequestStatus.REJECTED
-        request.comment = payload.comment
-        action = "Приказ отклонен"
-
-    log_action(db, current_user, action, "document_request", request.id)
+    _apply_decision(db, request, current_user, payload.action, payload.comment)
     db.commit()
     db.refresh(request)
     return request
@@ -393,8 +511,6 @@ def create_order(
     request = _get_visible_request(db, request_id, current_user)
     if _is_own_request(current_user, request):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Нельзя формировать приказ по собственной заявке")
-    if request.status not in {RequestStatus.SUBMITTED, RequestStatus.HR_REVIEW}:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Приказ формируется после проверки кадровой заявки")
     if request.order:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Приказ по заявке уже создан")
 
@@ -404,6 +520,10 @@ def create_order(
         _raise_validation_error(exc)
 
     manager = _get_target_manager(db, request, payload.manager_id)
+    # Переход «Сформировать приказ» выполняет исполнитель процессов: если шаблон не
+    # допускает это решение в текущем состоянии, будет 409 и приказ не создастся.
+    process_engine.decide(db, request, DecisionCode.MAKE_ORDER, current_user)
+
     defaults = _default_order_values(request, current_user)
     order_date = payload.order_date or date.today()
     order_number = _next_order_number(db, order_date.year)
@@ -417,7 +537,6 @@ def create_order(
         responsible_person=payload.responsible_person or defaults["responsible_person"],
         created_by=current_user.id,
     )
-    request.status = RequestStatus.MANAGER_REVIEW
     request.assigned_to = current_user.id
     request.manager_id = manager.id
     db.add(order)

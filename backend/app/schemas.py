@@ -253,7 +253,7 @@ class DocumentRequestUpdate(BaseModel):
 
 
 class HrDecision(BaseModel):
-    action: Literal["take", "return", "send_to_manager", "complete"]
+    action: Literal["take", "return", "send_to_manager", "complete", "accept"]
     comment: str | None = None
     manager_id: int | None = None
 
@@ -261,6 +261,151 @@ class HrDecision(BaseModel):
 class ManagerDecision(BaseModel):
     action: Literal["approve", "reject"]
     comment: str | None = None
+
+
+# ---------- Каркас процессов ----------
+
+
+class DecisionCreate(BaseModel):
+    code: str = Field(min_length=1, max_length=30)
+    comment: str | None = None
+
+
+class AvailableDecisionRead(BaseModel):
+    id_dec: int
+    code: str
+    name: str
+
+
+class TrajectoryPositionRead(BaseModel):
+    num_pos: int
+    id_state: int
+    state_name: str
+    id_dec: int | None = None
+    dec_name: str | None = None
+    id_per: int | None = None
+    person: str | None = None
+    d_beg: datetime
+    d_time: datetime | None = None
+    comment: str | None = None
+
+
+class ProcessLinkRead(BaseModel):
+    direction: str
+    id_link: int
+    role_name: str
+    role_kind: str
+    id_process: int
+    id_prod: int
+    template_name: str
+    state_name: str
+    d_link: datetime
+    d_unlink: datetime | None = None
+    document_type: str
+    document_code: str
+    employee: str
+
+
+class SubprocessRead(ProcessLinkRead):
+    active: bool
+    decisions: list[AvailableDecisionRead]
+    trajectory: list[TrajectoryPositionRead]
+
+
+class ProcessEventRead(BaseModel):
+    id_event: int
+    kind: str
+    id_src: int | None = None
+    id_process: int
+    dec_name: str
+    d_create: datetime
+    d_done: datetime | None = None
+    o_res: int | None = None
+    o_msg: str | None = None
+
+
+class ProcessStateRead(BaseModel):
+    id_process: int
+    id_type_pr: int
+    template_name: str
+    d_beg: datetime
+    d_end: datetime | None = None
+    current_state: str
+    decisions: list[AvailableDecisionRead]
+    trajectory: list[TrajectoryPositionRead]
+    links: list[ProcessLinkRead] = []
+    subprocesses: list[SubprocessRead] = []
+    events: list[ProcessEventRead] = []
+
+
+class MemberAssign(BaseModel):
+    member_id: int
+
+
+class TypeProcessRead(BaseModel):
+    id_type_pr: int
+    name: str
+    parent_id: int | None = None
+    class_name: str | None = None
+    base_process: int | None = None
+    proto_process: int | None = None
+    n: int
+    is_template: bool
+    descr: str | None = None
+    instances: int
+
+
+class TemplateStateRead(BaseModel):
+    id_state: int
+    name: str
+    flag_beg: bool
+    flag_end: bool
+    decisions: list[str]
+    groups: list[str]
+
+
+class TransitionRead(BaseModel):
+    groups: str | None = None
+    id_state: int | None = None
+    state_name: str | None = None
+    id_dec: int | None = None
+    dec_name: str | None = None
+    guard: str
+    id_next_state: int
+    next_state_name: str
+
+
+class TemplateRoleRead(BaseModel):
+    id_role: int
+    name: str
+    kind: str
+    class_name: str | None = None
+    child_template: str | None = None
+    assign_state: str | None = None
+    assign_decision: str | None = None
+    min_cnt: int
+    max_cnt: int
+
+
+class TemplateActionRead(BaseModel):
+    state_name: str
+    num_act: int
+    kind: str
+    role_name: str | None = None
+    decision: str | None = None
+
+
+class TemplateDetailsRead(BaseModel):
+    process: TypeProcessRead
+    states: list[TemplateStateRead]
+    transitions: list[TransitionRead]
+    roles: list[TemplateRoleRead] = []
+    actions: list[TemplateActionRead] = []
+
+
+class TemplateCopy(BaseModel):
+    name: str = Field(min_length=3, max_length=150)
+    class_code: str | None = None
 
 
 class DocumentRequestRead(BaseModel):

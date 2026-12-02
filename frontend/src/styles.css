@@ -857,3 +857,49 @@ button:disabled {
     flex-direction: column;
   }
 }
+
+.link-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--primary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.link-button:hover,
+.link-button.active {
+  color: var(--primary-dark);
+  font-weight: 600;
+}
+
+.inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-top: 14px;
+}
+
+.inline-form select {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.inline-actions button {
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+tr.muted td {
+  color: var(--muted, #6b7a90);
+}

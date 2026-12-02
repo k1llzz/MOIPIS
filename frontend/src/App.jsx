@@ -7,6 +7,7 @@ import LogsPage from "./pages/LogsPage";
 import LoginPage from "./pages/LoginPage";
 import NewRegistrationRequestPage from "./pages/NewRegistrationRequestPage";
 import NewRequestPage from "./pages/NewRequestPage";
+import ProcessesPage from "./pages/ProcessesPage";
 import ProfilePage from "./pages/ProfilePage";
 import RegistrationRequestsPage from "./pages/RegistrationRequestsPage";
 import RequestDetailsPage from "./pages/RequestDetailsPage";
@@ -103,6 +104,14 @@ export default function App() {
           element={
             <RequireAuth roles={["admin"]}>
               <DictionariesPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/processes"
+          element={
+            <RequireAuth roles={["hr", "admin"]}>
+              <ProcessesPage />
             </RequireAuth>
           }
         />

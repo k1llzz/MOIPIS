@@ -14,6 +14,8 @@ export const requestStatuses = [
   "Утверждена",
   "Отклонена",
   "Завершена",
+  "Включена в сводный приказ",
+  "Формирование состава",
 ];
 
 export const statusClass = {
@@ -25,6 +27,8 @@ export const statusClass = {
   Утверждена: "status-green",
   Отклонена: "status-red",
   Завершена: "status-slate",
+  "Включена в сводный приказ": "status-violet",
+  "Формирование состава": "status-muted",
 };
 
 export const fieldLabels = {

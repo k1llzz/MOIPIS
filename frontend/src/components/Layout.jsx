@@ -1,6 +1,7 @@
 import {
   ClipboardList,
   FilePlus2,
+  GitBranch,
   Home,
   LayoutDashboard,
   LogOut,
@@ -31,6 +32,7 @@ const navItems = {
     { to: "/hr/review", label: "Проверка заявок", icon: ClipboardList },
     { to: "/hr/registration/new", label: "Регистрация", icon: UserPlus },
     { to: "/requests", label: "Все заявки", icon: NotebookTabs },
+    { to: "/processes", label: "Процессы", icon: GitBranch },
   ],
   manager: [
     { to: "/", label: "Панель", icon: LayoutDashboard },
@@ -47,6 +49,7 @@ const navItems = {
     { to: "/admin/users", label: "Пользователи", icon: Users },
     { to: "/admin/logs", label: "Журнал", icon: ScrollText },
     { to: "/admin/dictionaries", label: "Справочники", icon: Settings },
+    { to: "/processes", label: "Процессы", icon: GitBranch },
   ],
 };
 

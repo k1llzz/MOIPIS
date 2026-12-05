@@ -1,6 +1,6 @@
-import { CheckCircle2, Download, FileText, Send, Undo2, XCircle } from "lucide-react";
+import { Archive, CheckCircle2, Download, FileText, Flag, Send, Undo2, XCircle } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { useParams } from "react-router-dom";
+import { Link, useParams } from "react-router-dom";
 import { api } from "../api/client";
 import StatusBadge from "../components/StatusBadge";
 import { fieldLabel, fieldsToObject, formatDate, formatDateTime, fullName } from "../data/catalogs";
@@ -10,6 +10,9 @@ export default function RequestDetailsPage() {
   const { id } = useParams();
   const { role, user } = useAuth();
   const [request, setRequest] = useState(null);
+  const [processInfo, setProcessInfo] = useState(null);
+  const [candidates, setCandidates] = useState([]);
+  const [memberId, setMemberId] = useState("");
   const [managers, setManagers] = useState([]);
   const [comment, setComment] = useState("");
   const [managerId, setManagerId] = useState("");
@@ -27,6 +30,19 @@ export default function RequestDetailsPage() {
     setError("");
     const data = await api.get(`/document-requests/${id}`);
     setRequest(data);
+    setProcessInfo(await api.get(`/document-requests/${id}/process`).catch(() => null));
+    if (data.document_type.code === "summary_order" && ["hr", "admin"].includes(role)) {
+      // кандидаты в состав: заявки, ожидающие решения кадрового отдела (кроме больничных, переводов и сводных)
+      const all = await api.get("/document-requests").catch(() => []);
+      setCandidates(
+        all.filter(
+          (item) =>
+            ["Отправлена", "На проверке у кадрового отдела"].includes(item.status) &&
+            !["summary_order", "transfer", "sick_leave"].includes(item.document_type.code) &&
+            item.employee.id !== user?.employee?.id,
+        ),
+      );
+    }
     setComment(data.comment || "");
     if (data.manager_id) setManagerId(String(data.manager_id));
   }
@@ -40,17 +56,72 @@ export default function RequestDetailsPage() {
 
   const fieldValues = useMemo(() => fieldsToObject(request?.fields), [request]);
   const isOwnRequest = request && user?.employee?.id === request.employee?.id;
-  const canSubmit = request && user?.employee?.id === request.employee?.id && ["Черновик", "Возвращена на доработку"].includes(request.status);
-  const canHrProcess = request && ["hr", "admin"].includes(role) && !isOwnRequest && ["Отправлена", "На проверке у кадрового отдела", "Возвращена на доработку"].includes(request.status);
-  const canManagerProcess =
-    request &&
-    ["manager", "admin"].includes(role) &&
-    request.status === "На утверждении у руководителя" &&
-    request.order &&
-    !isOwnRequest &&
-    (role === "admin" || request.manager_id === user?.id);
-  const canCreateOrder = request && ["hr", "admin"].includes(role) && !isOwnRequest && ["Отправлена", "На проверке у кадрового отдела"].includes(request.status) && !request.order;
-  const hasAvailableActions = Boolean(canSubmit || canHrProcess || canManagerProcess || canCreateOrder);
+  const isSummary = request?.document_type?.code === "summary_order";
+  // Допустимые решения приходят из исполнителя процессов (шаблон + права доступа группы к состоянию).
+  // Здесь дополнительно скрываются решения, запрещенные прикладными правилами (автор, самоутверждение).
+  const decisions = (processInfo?.decisions || []).filter((decision) => {
+    if (decision.code === "submit") return isOwnRequest;
+    if (decision.code === "make_order") return false;
+    if (["approve", "reject"].includes(decision.code)) {
+      return Boolean(request?.order || isSummary) && !isOwnRequest && (role === "admin" || request?.manager_id === user?.id);
+    }
+    return !isOwnRequest || isSummary;
+  });
+  const canCreateOrder =
+    request && !isOwnRequest && !request.order && (processInfo?.decisions || []).some((decision) => decision.code === "make_order");
+  const hasAvailableActions = Boolean(decisions.length || canCreateOrder);
+  const decisionIcons = {
+    submit: Send,
+    take: FileText,
+    return: Undo2,
+    approve: CheckCircle2,
+    reject: XCircle,
+    complete: Flag,
+    accept: Archive,
+    send_to_approval: Send,
+    visa_ok: CheckCircle2,
+    visa_no: XCircle,
+  };
+  const decisionStyles = {
+    submit: "primary-button",
+    approve: "primary-button",
+    reject: "danger-button",
+    send_to_approval: "primary-button",
+    visa_ok: "primary-button",
+    visa_no: "danger-button",
+  };
+  const members = (processInfo?.links || []).filter((link) => link.direction === "member");
+  const owners = (processInfo?.links || []).filter((link) => link.direction === "owner" && !link.d_unlink);
+  const canAddMembers = isSummary && ["hr", "admin"].includes(role) && request?.status === "Формирование состава";
+
+  async function withReload(action, message) {
+    setLoading(true);
+    setError("");
+    setSuccess("");
+    try {
+      await action();
+      setSuccess(message);
+      await load();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function addMember() {
+    return withReload(async () => {
+      await api.post(`/document-requests/${id}/members`, { member_id: Number(memberId) });
+      setMemberId("");
+    }, "Заявка включена в состав");
+  }
+
+  function subprocessDecision(processId, code) {
+    return withReload(
+      () => api.post(`/document-requests/${id}/subprocesses/${processId}/decisions`, { code, comment: comment || null }),
+      "Решение по подпроцессу принято",
+    );
+  }
 
   function buildOrderDefaults(data) {
     if (!data) return {};
@@ -104,17 +175,7 @@ export default function RequestDetailsPage() {
     setSuccess("");
     try {
       if (action === "submit") await api.post(`/document-requests/${id}/submit`, {});
-      if (action === "take") await api.post(`/document-requests/${id}/hr-decision`, { action: "take" });
-      if (action === "return") await api.post(`/document-requests/${id}/hr-decision`, { action: "return", comment });
-      if (action === "send_to_manager") {
-        await api.post(`/document-requests/${id}/hr-decision`, {
-          action: "send_to_manager",
-          manager_id: managerId ? Number(managerId) : null,
-          comment,
-        });
-      }
-      if (action === "approve") await api.post(`/document-requests/${id}/manager-decision`, { action: "approve", comment });
-      if (action === "reject") await api.post(`/document-requests/${id}/manager-decision`, { action: "reject", comment });
+      else await api.post(`/document-requests/${id}/decisions`, { code: action, comment: comment || null });
       setSuccess("Действие выполнено");
       await load();
     } catch (err) {
@@ -183,7 +244,7 @@ export default function RequestDetailsPage() {
     <section className="page">
       <div className="page-header">
         <div>
-          <h2>{request.order && role === "manager" ? "Приказ" : "Заявка"} #{request.id}</h2>
+          <h2>{isSummary ? "Сводный приказ" : request.order && role === "manager" ? "Приказ" : "Заявка"} #{request.id}</h2>
           <p>{request.order && role === "manager" ? request.order.order_title || request.document_type.name : request.document_type.name}</p>
         </div>
         <StatusBadge status={request.status} />
@@ -252,51 +313,22 @@ export default function RequestDetailsPage() {
                   <textarea value={comment} onChange={(event) => setComment(event.target.value)} />
                 </label>
 
-                {canSubmit && (
-                  <button className="primary-button full-width" disabled={loading} onClick={() => runAction("submit")}>
-                    <Send size={17} />
-                    Отправить заявку
-                  </button>
-                )}
-
-                {canHrProcess && (
-                  <div className="stack">
-                    {request.status === "Отправлена" && (
-                      <button className="secondary-button full-width" disabled={loading} onClick={() => runAction("take")}>
-                        <FileText size={17} />
-                        Взять на проверку
+                <div className="stack">
+                  {decisions.map((decision) => {
+                    const Icon = decisionIcons[decision.code] || CheckCircle2;
+                    return (
+                      <button
+                        key={decision.code}
+                        className={`${decisionStyles[decision.code] || "secondary-button"} full-width`}
+                        disabled={loading}
+                        onClick={() => runAction(decision.code)}
+                      >
+                        <Icon size={17} />
+                        {decision.name}
                       </button>
-                    )}
-                    <button className="secondary-button full-width" disabled={loading} onClick={() => runAction("return")}>
-                      <Undo2 size={17} />
-                      Вернуть на доработку
-                    </button>
-                    <label>
-                      Руководитель
-                      <select value={managerId} onChange={(event) => setManagerId(event.target.value)}>
-                        <option value="">Любой руководитель</option>
-                        {managers.map((manager) => (
-                          <option value={manager.id} key={manager.id}>
-                            {manager.employee?.full_name || manager.email}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-                )}
-
-                {canManagerProcess && (
-                  <div className="stack">
-                    <button className="primary-button full-width" disabled={loading} onClick={() => runAction("approve")}>
-                      <CheckCircle2 size={17} />
-                      Утвердить
-                    </button>
-                    <button className="danger-button full-width" disabled={loading} onClick={() => runAction("reject")}>
-                      <XCircle size={17} />
-                      Отклонить
-                    </button>
-                  </div>
-                )}
+                    );
+                  })}
+                </div>
               </>
             )}
 
@@ -360,6 +392,210 @@ export default function RequestDetailsPage() {
           </aside>
         )}
       </div>
+
+      {processInfo && (
+        <div className="card">
+          <div className="card-header">
+            <h3>Процесс: {processInfo.template_name}</h3>
+            <span className="muted">
+              Экземпляр №{processInfo.id_process} · {processInfo.d_end ? `завершен ${formatDateTime(processInfo.d_end)}` : "выполняется"}
+            </span>
+          </div>
+          <div className="section-title">Траектория</div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>№</th>
+                  <th>Состояние</th>
+                  <th>Вход в состояние</th>
+                  <th>Решение</th>
+                  <th>Принял</th>
+                  <th>Время решения</th>
+                  <th>Комментарий</th>
+                </tr>
+              </thead>
+              <tbody>
+                {processInfo.trajectory.map((position) => (
+                  <tr key={position.num_pos}>
+                    <td>{position.num_pos}</td>
+                    <td>{position.state_name}</td>
+                    <td>{formatDateTime(position.d_beg)}</td>
+                    <td>{position.dec_name || (processInfo.d_end ? "—" : "текущая позиция")}</td>
+                    <td>{position.person || "—"}</td>
+                    <td>{position.d_time ? formatDateTime(position.d_time) : "—"}</td>
+                    <td>{position.comment || "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {isSummary && processInfo && (
+        <div className="card">
+          <div className="card-header">
+            <h3>Состав сводного приказа</h3>
+            <span className="muted">Роль «Состав» · заявок: {members.filter((link) => !link.d_unlink).length}</span>
+          </div>
+          {members.length ? (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Заявка</th>
+                    <th>Сотрудник</th>
+                    <th>Состояние процесса заявки</th>
+                    <th>Включена</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {members.map((link) => (
+                    <tr key={link.id_link}>
+                      <td>
+                        <Link to={`/requests/${link.id_prod}`}>
+                          #{link.id_prod} {link.document_type}
+                        </Link>
+                      </td>
+                      <td>{link.employee}</td>
+                      <td>{link.state_name}</td>
+                      <td>{formatDateTime(link.d_link)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="muted">Состав пуст: включите заявки, ожидающие решения кадрового отдела.</div>
+          )}
+          {canAddMembers && (
+            <div className="inline-form">
+              <select value={memberId} onChange={(event) => setMemberId(event.target.value)}>
+                <option value="">Выберите заявку</option>
+                {candidates.map((item) => (
+                  <option value={item.id} key={item.id}>
+                    #{item.id} {item.document_type.name} — {fullName(item.employee)} ({item.status})
+                  </option>
+                ))}
+              </select>
+              <button className="secondary-button" disabled={!memberId || loading} onClick={addMember}>
+                <Send size={17} />
+                Включить в состав
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {owners.length > 0 && (
+        <div className="card">
+          <div className="card-header">
+            <h3>Входит в состав</h3>
+          </div>
+          {owners.map((link) => (
+            <p key={link.id_link}>
+              <Link to={`/requests/${link.id_prod}`}>
+                {link.document_type} #{link.id_prod}
+              </Link>{" "}
+              · роль «{link.role_name}» · состояние: {link.state_name}
+            </p>
+          ))}
+        </div>
+      )}
+
+      {processInfo?.subprocesses?.length > 0 && (
+        <div className="card">
+          <div className="card-header">
+            <h3>Подпроцессы (параллельное визирование)</h3>
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>№</th>
+                  <th>Подпроцесс</th>
+                  <th>Состояние</th>
+                  <th>Последнее решение</th>
+                  <th>Действия</th>
+                </tr>
+              </thead>
+              <tbody>
+                {processInfo.subprocesses.map((sub) => {
+                  const last = [...sub.trajectory].reverse().find((position) => position.dec_name);
+                  return (
+                    <tr key={sub.id_link} className={sub.active ? "" : "muted"}>
+                      <td>{sub.id_process}</td>
+                      <td>
+                        {sub.template_name}
+                        {!sub.active && " (отменен)"}
+                      </td>
+                      <td>{sub.state_name}</td>
+                      <td>{last ? `${last.dec_name} — ${last.person || "—"}` : "—"}</td>
+                      <td>
+                        <div className="inline-actions">
+                          {!isOwnRequest &&
+                            sub.decisions.map((decision) => {
+                              const Icon = decisionIcons[decision.code] || CheckCircle2;
+                              return (
+                                <button
+                                  key={decision.code}
+                                  className={decisionStyles[decision.code] || "secondary-button"}
+                                  disabled={loading}
+                                  onClick={() => subprocessDecision(sub.id_process, decision.code)}
+                                >
+                                  <Icon size={16} />
+                                  {decision.name}
+                                </button>
+                              );
+                            })}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {processInfo?.events?.length > 0 && (
+        <div className="card">
+          <div className="card-header">
+            <h3>События взаимодействия</h3>
+            <span className="muted">Асинхронные сигналы между процессами</span>
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>№</th>
+                  <th>Вид</th>
+                  <th>От процесса</th>
+                  <th>Кому</th>
+                  <th>Решение</th>
+                  <th>Обработано</th>
+                  <th>Результат</th>
+                </tr>
+              </thead>
+              <tbody>
+                {processInfo.events.map((event) => (
+                  <tr key={event.id_event}>
+                    <td>{event.id_event}</td>
+                    <td>{event.kind}</td>
+                    <td>{event.id_src ?? "—"}</td>
+                    <td>{event.id_process}</td>
+                    <td>{event.dec_name}</td>
+                    <td>{event.d_done ? formatDateTime(event.d_done) : "в очереди"}</td>
+                    <td>{event.o_res === 1 ? "OK" : event.o_msg || "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

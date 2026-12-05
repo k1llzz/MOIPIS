@@ -139,7 +139,9 @@ export default function NewRequestPage() {
                 setFile(null);
               }}
             >
-              {documentTypes.map((item) => (
+              {documentTypes
+                .filter((item) => item.code !== "summary_order" || ["hr", "admin"].includes(user?.role?.name))
+                .map((item) => (
                 <option value={item.id} key={item.id}>
                   {item.name}
                 </option>

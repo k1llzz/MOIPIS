@@ -50,6 +50,7 @@ export function validateRequestForm(documentType, fields, file = null) {
   if (["scheduled_vacation", "unscheduled_vacation", "unpaid_vacation"].includes(documentType.code)) {
     checkPeriod("start_date", "end_date");
     requirePositive("days_count");
+    if (!errors.days_count && Number(fields.days_count) > 365) errors.days_count = "Не более 365 календарных дней";
   }
 
   if (documentType.code === "sick_leave") {
